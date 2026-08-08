@@ -30,6 +30,8 @@ blueprint:
       selector:
         device:
           integration: zha
+          manufacturer: IKEA of Sweden
+          model: TRADFRI on/off switch          
     target_entity:
       name: Target Entity
       description: >-
