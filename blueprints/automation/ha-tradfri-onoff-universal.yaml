@@ -10,7 +10,6 @@ blueprint:
     light (e.g. a switch/socket), holding has no extra effect beyond the initial
     on/off.
   domain: automation
-  source_url: https://github.com/lubosbury/zha-tradfri-onof-universal/blob/main/blueprints/automation/lubosbury/zha-tradfri-onoff-universal.yaml
   input:
     remote:
       name: Remote
