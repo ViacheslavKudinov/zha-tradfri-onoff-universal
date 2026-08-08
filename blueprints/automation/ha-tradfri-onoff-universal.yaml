@@ -1,42 +1,65 @@
 blueprint:
-  name: "ZHA Remote — On/Off + Hold-to-Dim Control"
-  description: >
-    Control any light or switch entity with an IKEA TRADFRI on/off remote (2-button) via ZHA.
-    Single press: top button turns the target(s) on, bottom button turns them off.
-    Hold: if every targeted entity is a light, holding the top button brightens and
-    holding the bottom button dims. Steps use a configurable coarse size (10% by
-    default) through most of the range, and a smaller configurable step near the
-    low end for gentler control close to off. If any targeted entity is not a
-    light (e.g. a switch/socket), holding has no extra effect beyond the initial
-    on/off.
+  name: ZHA Remote — On/Off + Hold-to-Dim Control
+  description: >-
+    Bridges a ZHA remote/dimmer's raw Zigbee events to a target light or
+    switch, for remotes not bound directly to the device.
+
+    - On/Off cluster (6): toggles the target on/off. Works for lights,
+      switches/outlets, or anything else `homeassistant.turn_on/off`
+      supports.
+    - Level Control cluster (8) `move_with_on_off` / `move`: ramps
+      brightness up/down while the button is held. Only takes effect if
+      the target is a light — a switch/outlet has no brightness, so these
+      events are silently ignored for it, leaving on/off as the only
+      control.
+
+    Relies on `mode: restart` — releasing the button sends a Zigbee `stop`
+    event that matches none of the branches, so the automation's next
+    trigger run cancels whichever dim loop is currently in progress.
+
+    The up-ramp runs its coarse zone at half the configured poll interval
+    (same average speed as a single, larger step) to limit the visible
+    overshoot from a leftover in-flight step after button release. Reduce
+    the poll interval or coarse step further if you still see this on your
+    hardware.
   domain: automation
   input:
-    remote:
-      name: Remote
-      description: The IKEA TRADFRI on/off switch (ZHA) that will control the target(s).
+    remote_device:
+      name: Remote / Dimmer Device
+      description: The ZHA device that sends the on/off and hold-to-dim commands.
       selector:
         device:
           integration: zha
           manufacturer: IKEA of Sweden
-          model: TRADFRI on/off switch
-    target:
-      name: Target entities
-      description: >
-        The light and/or switch entities to control. Hold-to-dim only activates
-        when every selected entity is a light.
+          model: TRADFRI on/off switch          
+    target_entity:
+      name: Target Entity
+      description: >-
+        The light or switch entity this remote should control. Dimming
+        (hold-to-ramp) only applies if this is a light — switches/outlets
+        get on/off only, and any move/move_with_on_off events are ignored
+        for them.
       selector:
         entity:
           domain:
             - light
             - switch
-          multiple: true
+    endpoint_id:
+      name: Zigbee Endpoint ID
+      description: >-
+        Endpoint the remote sends commands on. Almost always 1 — check
+        Developer Tools > Events (listen for zha_event) if unsure.
+      default: 1
+      selector:
+        number:
+          min: 1
+          max: 255
+          mode: box
     fine_step_threshold:
       name: Fine-Step Threshold (%)
-      description: >
-        Brightness percentage at/below which the smaller Step Size is used
-        instead of the standard 10% step, for gentler control near off. Uses
-        the lowest current brightness among all targeted lights, so the whole
-        group switches to fine steps if any one of them is near the threshold.
+      description: >-
+        Brightness percentage at/below which the automation uses 1% steps
+        instead of the coarse step, for gentle control near off.
       default: 10
       selector:
         number:
@@ -44,102 +67,126 @@ blueprint:
           max: 50
           unit_of_measurement: "%"
           mode: slider
-    step_pct:
-      name: Fine Step Size (%)
-      description: Step size used at/below the fine-step threshold.
-      default: 1
+    coarse_step_pct:
+      name: Coarse Step Size (%)
+      description: Step size used once brightness is above the fine-step threshold.
+      default: 5
       selector:
         number:
           min: 1
-          max: 10
+          max: 20
           unit_of_measurement: "%"
           mode: slider
-mode: restart
-trigger:
-  - platform: event
+    poll_interval_ms:
+      name: Poll Interval (ms)
+      description: >-
+        Delay between steps in the fine-step zone. The up-ramp's coarse
+        zone automatically runs at half this interval to keep its ramp
+        rate consistent while limiting release-overshoot; the down-ramp's
+        coarse zone uses the full interval.
+      default: 100
+      selector:
+        number:
+          min: 50
+          max: 500
+          unit_of_measurement: ms
+          mode: box
+
+triggers:
+  - trigger: event
     event_type: zha_event
     event_data:
-      device_id: !input remote
-action:
+      device_id: !input remote_device
+
+actions:
   - variables:
       command: "{{ trigger.event.data.command }}"
       cluster_id: "{{ trigger.event.data.cluster_id }}"
-      target_entities: !input target
-      all_lights: >-
-        {{ (target_entities | map('regex_search', '^light\\.') | select | list | length)
-           == (target_entities | list | length) }}
-      fine_step_threshold: !input fine_step_threshold
-      step_pct: !input step_pct
+      event_endpoint: "{{ trigger.event.data.endpoint_id }}"
+      target_entity: !input target_entity
+      target_domain: "{{ target_entity.split('.')[0] }}"
+      configured_endpoint: !input endpoint_id
+      fine_threshold: !input fine_step_threshold
+      coarse_step: !input coarse_step_pct
+      poll_ms: !input poll_interval_ms
   - choose:
+      # --- On/Off cluster (6) --- works for any entity domain
       - conditions:
-          - "{{ command == 'on' }}"
-          - "{{ cluster_id == 6 }}"
+          - condition: template
+            value_template: >-
+              {{ command == 'on' and cluster_id == 6 and event_endpoint == configured_endpoint }}
         sequence:
-          - service: homeassistant.turn_on
+          - action: homeassistant.turn_on
             target:
-              entity_id: !input target
+              entity_id: "{{ target_entity }}"
+
       - conditions:
-          - "{{ command == 'off' }}"
-          - "{{ cluster_id == 6 }}"
+          - condition: template
+            value_template: >-
+              {{ command == 'off' and cluster_id == 6 and event_endpoint == configured_endpoint }}
         sequence:
-          - service: homeassistant.turn_off
+          - action: homeassistant.turn_off
             target:
-              entity_id: !input target
+              entity_id: "{{ target_entity }}"
+
+      # --- Level Control cluster (8): hold to dim up (from off) ---
+      # Only applies to light entities; switches/outlets have no brightness
+      # and skip this branch even if a move_with_on_off event arrives.
       - conditions:
-          - "{{ command == 'move_with_on_off' }}"
-          - "{{ cluster_id == 8 }}"
-          - "{{ all_lights }}"
+          - condition: template
+            value_template: >-
+              {{ command == 'move_with_on_off' and cluster_id == 8
+                 and event_endpoint == configured_endpoint and target_domain == 'light' }}
         sequence:
           - repeat:
               while:
                 - condition: template
-                  value_template: "{{ repeat.index < 10 }}"
+                  value_template: "{{ repeat.index <= 200 }}"
+                - condition: template
+                  value_template: >-
+                    {{ (state_attr(target_entity, 'brightness') | default(0, true)) < 253 }}
               sequence:
                 - variables:
                     current_pct: >-
-                      {%- set ns = namespace(min_pct=100) -%}
-                      {%- for e in target_entities -%}
-                        {%- set b = state_attr(e, 'brightness') | default(0, true) -%}
-                        {%- set pct = (b / 255 * 100) | round(0) -%}
-                        {%- if pct < ns.min_pct -%}
-                          {%- set ns.min_pct = pct -%}
-                        {%- endif -%}
-                      {%- endfor -%}
-                      {{ ns.min_pct | int }}
-                    dyn_step: "{{ step_pct if current_pct < fine_step_threshold else 10 }}"
-                - service: light.turn_on
+                      {{ ((state_attr(target_entity, 'brightness') | default(0, true))
+                         / 255 * 100) | round(0) }}
+                    step_pct: "{{ 1 if current_pct < fine_threshold else coarse_step }}"
+                    wait_ms: >-
+                      {{ poll_ms if current_pct < fine_threshold else (poll_ms / 2) | round(0) }}
+                - action: light.turn_on
                   target:
-                    entity_id: !input target
+                    entity_id: "{{ target_entity }}"
                   data:
-                    transition: 1
-                    brightness_step_pct: "{{ dyn_step }}"
-                - delay: 1
+                    brightness_step_pct: "{{ step_pct }}"
+                - delay:
+                    milliseconds: "{{ wait_ms }}"
+
+      # --- Level Control cluster (8): hold to dim down (already on) ---
+      # Only applies to light entities; see note above.
       - conditions:
-          - "{{ command == 'move' }}"
-          - "{{ cluster_id == 8 }}"
-          - "{{ all_lights }}"
+          - condition: template
+            value_template: >-
+              {{ command == 'move' and cluster_id == 8
+                 and event_endpoint == configured_endpoint and target_domain == 'light' }}
         sequence:
           - repeat:
               while:
                 - condition: template
-                  value_template: "{{ repeat.index < 10 }}"
+                  value_template: "{{ repeat.index <= 100 }}"
+                - condition: template
+                  value_template: >-
+                    {{ (state_attr(target_entity, 'brightness') | default(0, true)) > 5 }}
               sequence:
                 - variables:
                     current_pct: >-
-                      {%- set ns = namespace(min_pct=100) -%}
-                      {%- for e in target_entities -%}
-                        {%- set b = state_attr(e, 'brightness') | default(0, true) -%}
-                        {%- set pct = (b / 255 * 100) | round(0) -%}
-                        {%- if pct < ns.min_pct -%}
-                          {%- set ns.min_pct = pct -%}
-                        {%- endif -%}
-                      {%- endfor -%}
-                      {{ ns.min_pct | int }}
-                    dyn_step: "{{ -step_pct if current_pct <= fine_step_threshold else -10 }}"
-                - service: light.turn_on
+                      {{ ((state_attr(target_entity, 'brightness') | default(0, true))
+                         / 255 * 100) | round(0) }}
+                    step_pct: "{{ -1 if current_pct <= fine_threshold else -coarse_step }}"
+                - action: light.turn_on
                   target:
-                    entity_id: !input target
+                    entity_id: "{{ target_entity }}"
                   data:
-                    transition: 1
-                    brightness_step_pct: "{{ dyn_step }}"
-                - delay: 1
+                    brightness_step_pct: "{{ step_pct }}"
+                - delay:
+                    milliseconds: "{{ poll_ms }}"
+mode: restart
