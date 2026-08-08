@@ -1,5 +1,5 @@
 blueprint:
-  name: "ZHA - IKEA TRADFRI on/off switch (universal: lights & switches)"
+  name: "ZHA Remote — On/Off + Hold-to-Dim Control"
   description: >
     Control any light or switch entity with an IKEA TRADFRI on/off remote (2-button) via ZHA.
     Single press: top button turns the target(s) on, bottom button turns them off.
